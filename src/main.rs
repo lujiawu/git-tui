@@ -1,0 +1,612 @@
+mod config;
+mod display;
+mod git_status;
+mod logic;
+mod scan;
+
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    process::Command,
+    rc::Rc,
+    sync::Arc,
+};
+
+use opentui::prelude::*;
+use opentui::style::{Color, Span, Stylize};
+
+use crate::config::{Commands, Config};
+use crate::display::{
+    STATUS_WIDTH, display_path, display_width, ellipsis_left, layout_widths, pad_left, pad_right,
+    truncate_right, wrap_chars,
+};
+use crate::git_status::{GitStatus, Project, status_text};
+use crate::logic::{Action, Intent, Phase, State, Tool};
+
+const PRIMARY: Color = Color::rgb(0x18, 0x1B, 0x21);
+const SECONDARY: Color = Color::rgb(0x9A, 0xA3, 0xB2);
+const TERTIARY: Color = Color::rgb(0x2B, 0x4C, 0x7E);
+const TEXT: Color = Color::rgb(0xE6, 0xE9, 0xEF);
+const SELECTED_TEXT: Color = Color::rgb(0xF5, 0xF8, 0xFF);
+const ACCENT: Color = Color::rgb(0x67, 0xC8, 0xE8);
+const SUCCESS: Color = Color::rgb(0x7B, 0xD8, 0x8F);
+const WARNING: Color = Color::rgb(0xF0, 0xB4, 0x54);
+const ERROR: Color = Color::rgb(0xFF, 0xB0, 0xA8);
+const ERROR_BG: Color = Color::rgb(0x3A, 0x1E, 0x22);
+
+const HINT: &str = "↑↓/jk move · Enter open · d hunk · l lazygit · Esc";
+const SEARCH_PROMPT: &str = "s 搜索名称 / 路径 / 分支  ·  r 刷新";
+
+#[derive(Clone)]
+struct Ui {
+    header: Text,
+    list: Text,
+    footer: Text,
+    size: Rc<Cell<(u32, u32)>>,
+}
+
+struct StatusUpdate {
+    path: String,
+    git: Option<GitStatus>,
+}
+
+struct ScanUpdate {
+    projects: Vec<Project>,
+}
+
+fn styled(text: String, fg: Color, bg: Option<Color>) -> Span<'static> {
+    let span = text.fg(fg);
+    match bg {
+        Some(bg) => span.bg(bg),
+        None => span,
+    }
+}
+
+fn spawn_status_fetch(proxy: AppProxy, path: String) {
+    std::thread::spawn(move || {
+        let git = git_status::fetch(&path);
+        let _ = proxy.send(StatusUpdate { path, git });
+    });
+}
+
+fn render(ui: &Ui, state: &State) {
+    let (width, height) = ui.size.get();
+    let width = (width as usize).max(20);
+    let rows = (height as usize).saturating_sub(2);
+
+    let (prompt, prompt_fg, prompt_w) = if state.search_active {
+        (
+            format!("{}▌", state.query),
+            TEXT,
+            display_width(&state.query) + 1,
+        )
+    } else if state.query.is_empty() {
+        (
+            SEARCH_PROMPT.to_owned(),
+            SECONDARY,
+            display_width(SEARCH_PROMPT),
+        )
+    } else {
+        (state.query.clone(), SECONDARY, display_width(&state.query))
+    };
+    let mut header = vec!["gp".fg(ACCENT).bold(), "  ".into(), prompt.fg(prompt_fg)];
+    header.push(styled(
+        " ".repeat(width.saturating_sub(4 + prompt_w)),
+        TEXT,
+        None,
+    ));
+    ui.header.set_text(header);
+
+    let items = state.visible();
+    let mut lines: Vec<Span<'static>> = Vec::new();
+    if items.is_empty() {
+        let message = if state.projects.is_empty() {
+            "  无扫描仓库：请检查配置中的 roots"
+        } else {
+            "  无匹配项目"
+        };
+        lines.push(styled(pad_right(message, width), SECONDARY, None));
+        lines.push("\n".into());
+    } else {
+        let widths = layout_widths(width);
+        let mut rendered_rows = 0usize;
+        let mut remaining_rows = rows;
+        for project in &items {
+            let path_chunks = wrap_chars(display_path(&project.path), widths.path);
+            let branch = project.git.as_ref().map_or("", |g| g.branch.as_str());
+            let branch_chunks = wrap_chars(branch, widths.branch);
+            let item_rows = path_chunks.len() + branch_chunks.len();
+            if rendered_rows + item_rows <= state.scroll {
+                rendered_rows += item_rows;
+                continue;
+            }
+            if rendered_rows >= state.scroll + rows {
+                break;
+            }
+            let selected = project.path == state.selected;
+            let bg = selected.then_some(TERTIARY);
+            let fg = if selected { SELECTED_TEXT } else { TEXT };
+            let muted = if selected { SELECTED_TEXT } else { SECONDARY };
+            let status = truncate_right(&status_text(&project.git), STATUS_WIDTH);
+            let remote = status
+                .find(' ')
+                .map(|idx| status[idx..].to_owned())
+                .unwrap_or_default();
+            let base = status[..status.len() - remote.len()].to_owned();
+            let base_fg = if selected {
+                SELECTED_TEXT
+            } else if project.git.as_ref().is_some_and(|g| !g.ok) {
+                ERROR
+            } else if project.git.as_ref().is_some_and(|g| g.changes > 0) {
+                WARNING
+            } else {
+                SUCCESS
+            };
+            let remote_fg = if selected { SELECTED_TEXT } else { ACCENT };
+
+            for (i, chunk) in path_chunks.iter().enumerate() {
+                let row = rendered_rows + i;
+                if row < state.scroll || row >= state.scroll + rows {
+                    continue;
+                }
+                lines.push(styled(if i == 0 { "> " } else { "  " }.into(), muted, bg));
+                lines.push(styled(pad_right(chunk, widths.path), fg, bg));
+                lines.push("\n".into());
+                remaining_rows = remaining_rows.saturating_sub(1);
+            }
+            for (i, chunk) in branch_chunks.iter().enumerate() {
+                let row = rendered_rows + path_chunks.len() + i;
+                if row < state.scroll || row >= state.scroll + rows {
+                    continue;
+                }
+                lines.push(styled("  ".into(), muted, bg));
+                lines.push(styled(pad_right(chunk, widths.branch), muted, bg));
+                if i + 1 == branch_chunks.len() {
+                    if widths.time > 0 {
+                        let time = project
+                            .git
+                            .as_ref()
+                            .map_or("", |g| g.modified_text.as_str());
+                        lines.push(styled(" ".into(), muted, bg));
+                        lines.push(styled(pad_left(time, widths.time), muted, bg));
+                    }
+                    lines.push(styled(
+                        " ".repeat(STATUS_WIDTH.saturating_sub(display_width(&status))),
+                        muted,
+                        bg,
+                    ));
+                    lines.push(styled(base.clone(), base_fg, bg));
+                    if !remote.is_empty() {
+                        lines.push(styled(remote.clone(), remote_fg, bg));
+                    }
+                } else {
+                    lines.push(styled(" ".repeat(widths.meta), muted, bg));
+                }
+                lines.push("\n".into());
+                remaining_rows = remaining_rows.saturating_sub(1);
+            }
+            rendered_rows += item_rows;
+        }
+        if remaining_rows > 0 {
+            lines.push(styled(" ".repeat(width), TEXT, None));
+            lines.push("\n".into());
+        }
+    }
+    ui.list.set_text(lines);
+
+    let footer: Vec<Span<'static>> = if !state.error.is_empty() {
+        vec![styled(
+            pad_right(
+                &truncate_right(&format!("错误：{}", state.error), width),
+                width,
+            ),
+            ERROR,
+            Some(ERROR_BG),
+        )]
+    } else {
+        let hint = truncate_right(HINT, width / 2);
+        let path_w = width.saturating_sub(display_width(&hint) + 1);
+        let path = state
+            .selected_project()
+            .map_or(String::new(), |p| ellipsis_left(&p.path, path_w));
+        vec![
+            pad_right(&path, path_w).fg(SECONDARY),
+            format!(" {}", hint).fg(SECONDARY),
+        ]
+    };
+    ui.footer.set_text(footer);
+}
+
+fn launch_external(
+    app: &App,
+    state: &Rc<RefCell<State>>,
+    ui: &Ui,
+    commands: &Commands,
+    tool: Tool,
+) {
+    let command = match tool {
+        Tool::Open => &commands.open,
+        Tool::Hunk => &commands.hunk,
+        Tool::LazyGit => &commands.lazygit,
+    };
+    if !config::program_available(command) {
+        state.borrow_mut().reduce(Action::Fail(format!(
+            "{} 未安装或启动失败：请检查配置中的命令",
+            config::command_program(command)
+        )));
+        render(ui, &state.borrow());
+        return;
+    }
+    let Some(path) = state.borrow().selected_project().map(|p| p.path.clone()) else {
+        state
+            .borrow_mut()
+            .reduce(Action::Fail("无选中项目，未启动".into()));
+        render(ui, &state.borrow());
+        return;
+    };
+    let expanded = config::expand(command);
+    let tool_name = tool.name();
+    state.borrow_mut().reduce(Action::Launch(tool));
+    if state.borrow().phase != Phase::External {
+        render(ui, &state.borrow());
+        return;
+    }
+
+    let ui_task = ui.clone();
+    let state_task = Rc::clone(state);
+    app.release_terminal(move |cx| {
+        // Herdr sets TERM=dumb; hunkdiff's bundled OpenTUI then fails enum decoding with value 3.
+        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        env.insert("TERM".into(), "xterm-256color".into());
+        let result = Command::new("sh")
+            .arg("-c")
+            .arg(&expanded)
+            .current_dir(&path)
+            .env_clear()
+            .envs(env)
+            .status();
+        spawn_status_fetch(cx.app().proxy(), path.clone());
+        cx.defer(move |_cx| {
+            let mut current = state_task.borrow_mut();
+            current.reduce(Action::Resume);
+            if let Err(e) = result {
+                current.reduce(Action::Fail(format!("{tool_name} 启动失败：{e}")));
+            }
+            render(&ui_task, &current);
+        });
+    });
+}
+
+fn build_with(
+    app: &App,
+    initial: State,
+    commands: Commands,
+    roots: Arc<Vec<PathBuf>>,
+) -> Rc<RefCell<State>> {
+    let state = Rc::new(RefCell::new(initial));
+    let commands = Rc::new(commands);
+    app.root().bg(PRIMARY).column();
+    let header = Text::new(app, "").bg(PRIMARY);
+    let list = Text::new(app, "").bg(PRIMARY).grow(1.0);
+    let footer = Text::new(app, "").bg(PRIMARY);
+    app.root().add(&header).add(&list).add(&footer);
+
+    let ui = Ui {
+        header,
+        list,
+        footer,
+        size: Rc::new(Cell::new((80, 24))),
+    };
+    render(&ui, &state.borrow());
+
+    let ui_layout = ui.clone();
+    let state_layout = Rc::clone(&state);
+    app.on_layout_changed(move |_cx, width, height| {
+        ui_layout.size.set((width, height));
+        let mut state = state_layout.borrow_mut();
+        state.visible_rows = (height as usize).saturating_sub(2);
+        state.widths = layout_widths((width as usize).max(20));
+        state.ensure_visible();
+        render(&ui_layout, &state);
+    });
+
+    let ui_msg = ui.clone();
+    let state_msg = Rc::clone(&state);
+    app.on_message(move |_cx, update: &StatusUpdate| {
+        state_msg
+            .borrow_mut()
+            .reduce(Action::Status(update.path.clone(), update.git.clone()));
+        render(&ui_msg, &state_msg.borrow());
+    });
+
+    let ui_scan = ui.clone();
+    let state_scan = Rc::clone(&state);
+    app.on_message(move |cx, update: &ScanUpdate| {
+        state_scan
+            .borrow_mut()
+            .reduce(Action::Refresh(update.projects.clone()));
+        let paths: Vec<String> = state_scan
+            .borrow()
+            .projects
+            .iter()
+            .map(|p| p.path.clone())
+            .collect();
+        for path in paths {
+            spawn_status_fetch(cx.app().proxy(), path);
+        }
+        render(&ui_scan, &state_scan.borrow());
+    });
+
+    let state_key = Rc::clone(&state);
+    app.on_key(move |cx, key| {
+        let intent = state_key.borrow().on_key(key);
+        match intent {
+            Intent::Quit => cx.quit(),
+            Intent::Move(delta) => {
+                state_key.borrow_mut().reduce(Action::Move(delta));
+                render(&ui, &state_key.borrow());
+            }
+            Intent::Type(c) => {
+                state_key.borrow_mut().reduce(Action::Type(c));
+                render(&ui, &state_key.borrow());
+            }
+            Intent::Backspace => {
+                state_key.borrow_mut().reduce(Action::Backspace);
+                render(&ui, &state_key.borrow());
+            }
+            Intent::ActivateSearch => {
+                state_key.borrow_mut().reduce(Action::ActivateSearch);
+                render(&ui, &state_key.borrow());
+            }
+            Intent::DeactivateSearch => {
+                state_key.borrow_mut().reduce(Action::DeactivateSearch);
+                render(&ui, &state_key.borrow());
+            }
+            Intent::Refresh => {
+                let proxy = cx.app().proxy();
+                let roots = Arc::clone(&roots);
+                std::thread::spawn(move || {
+                    let projects = scan::scan(&roots);
+                    let _ = proxy.send(ScanUpdate { projects });
+                });
+            }
+            Intent::Launch(tool) => {
+                launch_external(cx.app(), &state_key, &ui, &commands, tool);
+            }
+            Intent::None => {
+                if !state_key.borrow().error.is_empty() {
+                    state_key.borrow_mut().reduce(Action::Fail(String::new()));
+                    render(&ui, &state_key.borrow());
+                }
+            }
+        }
+    });
+
+    state
+}
+
+/// Shared UI entry for `main()` and `TestApp` tests.
+fn build(app: &App) -> Result<Rc<RefCell<State>>, String> {
+    let Config { roots, commands } = config::load()?;
+    let projects = scan::scan(&roots);
+    Ok(build_with(
+        app,
+        State::new(projects),
+        commands,
+        Arc::new(roots),
+    ))
+}
+
+fn main() -> opentui::Result<()> {
+    let app = App::new(AppOptions::default().with_theme(Theme::dark()))?;
+    let state = build(&app).map_err(opentui::Error::other)?;
+    let paths: Vec<String> = state
+        .borrow()
+        .projects
+        .iter()
+        .map(|p| p.path.clone())
+        .collect();
+    for path in paths {
+        spawn_status_fetch(app.proxy(), path);
+    }
+    app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_status::Project;
+    use opentui::testing::TestApp;
+
+    fn fixtures() -> Vec<Project> {
+        ["git-tui", "我的笔记"]
+            .into_iter()
+            .map(|name| Project {
+                path: format!("/repos/{name}"),
+                name: name.into(),
+                git: Some(GitStatus {
+                    branch: "main".into(),
+                    changes: 0,
+                    ahead: 0,
+                    behind: 0,
+                    upstream: true,
+                    modified: 1700000000,
+                    modified_text: "11-14 22:13".into(),
+                    ok: true,
+                }),
+            })
+            .collect()
+    }
+
+    fn commands() -> Commands {
+        Commands {
+            open: "$SHELL".into(),
+            hunk: "hunk".into(),
+            lazygit: "lazygit".into(),
+        }
+    }
+
+    fn no_roots() -> Arc<Vec<PathBuf>> {
+        Arc::new(Vec::new())
+    }
+
+    fn screen(app: &TestApp, height: u32) -> String {
+        let frame = app.render();
+        (0..height)
+            .map(|row| frame.row(row).trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn build_should_render_projects_status_and_hint() {
+        let app = TestApp::new(100, 6);
+        build_with(&app, State::new(fixtures()), commands(), no_roots());
+        let text = screen(&app, 6);
+        assert!(
+            text.contains("git-tui"),
+            "expected project name, got:\n{text}"
+        );
+        assert!(text.contains("✓"), "expected clean status, got:\n{text}");
+        assert!(
+            text.contains("↑↓/jk move"),
+            "expected footer hint, got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn type_and_backspace_should_filter_projects() {
+        let app = TestApp::new(100, 6);
+        let state = build_with(&app, State::new(fixtures()), commands(), no_roots());
+        app.press("g");
+        assert_eq!(
+            state.borrow().query,
+            "",
+            "inactive input should ignore letters"
+        );
+        app.press("s");
+        app.press("g");
+        app.press("t");
+        let text = screen(&app, 6);
+        assert!(
+            text.contains("git-tui"),
+            "expected fuzzy match, got:\n{text}"
+        );
+        assert!(
+            !text.contains("我的笔记"),
+            "expected non-match hidden, got:\n{text}"
+        );
+        assert_eq!(state.borrow().query, "gt");
+        app.press("Backspace");
+        app.press("Backspace");
+        assert_eq!(state.borrow().query, "");
+        assert!(screen(&app, 6).contains("我的笔记"));
+    }
+
+    #[test]
+    fn header_shows_cursor_only_when_search_is_active() {
+        let app = TestApp::new(100, 6);
+        build_with(&app, State::new(fixtures()), commands(), no_roots());
+        assert!(screen(&app, 6).contains(SEARCH_PROMPT));
+        app.press("s");
+        assert!(screen(&app, 6).contains("▌"));
+        app.press("g");
+        app.press("Escape");
+        let text = screen(&app, 6);
+        assert!(!text.contains("▌"), "cursor should hide on Esc:\n{text}");
+        assert!(text.contains("g"), "filter should be kept on Esc:\n{text}");
+    }
+
+    #[test]
+    fn empty_query_function_keys_and_error_clearing_should_work() {
+        let app = TestApp::new(100, 6);
+        let state = build_with(&app, State::new(fixtures()), commands(), no_roots());
+        state
+            .borrow_mut()
+            .reduce(Action::Fail("hunk 未安装".into()));
+        app.press(" ");
+        assert!(state.borrow().error.is_empty());
+        assert_eq!(state.borrow().query, "");
+        assert_eq!(state.borrow().phase, Phase::List);
+    }
+
+    #[test]
+    fn cjk_width_helpers_should_truncate_and_ellipsize() {
+        assert_eq!(display_width("我的笔记"), 8);
+        assert_eq!(truncate_right("我的笔记repo", 7), "我的笔…");
+        assert_eq!(
+            ellipsis_left("/srv/repos/notes/我的笔记", 12),
+            "…es/我的笔记"
+        );
+    }
+
+    #[test]
+    fn render_shows_home_relative_wrapped_path_and_modified_time() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let path = format!("{home}/projects/workspace/very-long-project-directory/notes");
+        let project = Project {
+            path: path.clone(),
+            name: "notes".into(),
+            git: Some(GitStatus {
+                branch: "main".into(),
+                changes: 1,
+                ahead: 0,
+                behind: 0,
+                upstream: false,
+                modified: 1700000000,
+                modified_text: "11-14 22:13".into(),
+                ok: true,
+            }),
+        };
+        let app = TestApp::new(50, 8);
+        build_with(&app, State::new(vec![project]), commands(), no_roots());
+        let text = screen(&app, 8);
+        let chunks = wrap_chars(display_path(&path), layout_widths(50).path);
+        assert!(chunks.len() >= 2, "expected wrapped path");
+        for chunk in &chunks {
+            assert!(
+                text.contains(chunk.as_str()),
+                "missing {chunk:?} in:\n{text}"
+            );
+        }
+        assert!(text.contains("11-14 22:13"), "missing time in:\n{text}");
+        assert!(
+            !text.contains(&format!("{home}/")),
+            "home should be hidden:\n{text}"
+        );
+    }
+
+    #[test]
+    fn render_wraps_long_branch_and_keeps_meta_on_last_line() {
+        let branch = "feat/very-long-branch-name-that-needs-wrapping-across-lines";
+        let project = Project {
+            path: "/repos/git-tui".into(),
+            name: "git-tui".into(),
+            git: Some(GitStatus {
+                branch: branch.into(),
+                changes: 1,
+                ahead: 0,
+                behind: 0,
+                upstream: false,
+                modified: 1700000000,
+                modified_text: "11-14 22:13".into(),
+                ok: true,
+            }),
+        };
+        let app = TestApp::new(60, 8);
+        build_with(&app, State::new(vec![project]), commands(), no_roots());
+        let text = screen(&app, 8);
+        let chunks = wrap_chars(branch, layout_widths(60).branch);
+        assert!(chunks.len() >= 2, "expected wrapped branch");
+        for chunk in &chunks {
+            assert!(
+                text.contains(chunk.as_str()),
+                "missing branch chunk {chunk:?} in:\n{text}"
+            );
+        }
+        assert!(text.contains("11-14 22:13"), "missing time in:\n{text}");
+        assert!(text.contains("● 1"), "missing status in:\n{text}");
+    }
+}

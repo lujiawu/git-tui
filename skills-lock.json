@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "opentui": {
+      "commit": "56d37916b2f37f72271c2b557e18b9221ef5dabd",
+      "computedHash": "2965c3abeee4a4437c44d7bbff39a31f678f7a95077e5fa4c5e51dbf05ba7b6d",
+      "skillPath": "packages/web/src/content/SKILL.md",
+      "source": "anomalyco/opentui",
+      "sourceType": "github"
+    },
+    "rust-best-practices": {
+      "commit": "7bb6475737811c4e20d6cee177d582b091ad44e0",
+      "computedHash": "7e12e68aa50152eb7ba9ea1f88ca5380c846ea0175f8ab6788bb79b7faf12ca0",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "source": "apollographql/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

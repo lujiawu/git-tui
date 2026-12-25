@@ -1,0 +1,12 @@
+# 复制到 ~/.config/gp/config.toml（或 $XDG_CONFIG_HOME/gp/config.toml）
+# 扫描根目录：可多个、层级不限，按规范路径去重；~ 与 $VAR 会展开
+roots = [
+  "~/github",
+  "~/Projects",
+]
+
+# 可选：覆盖 Enter / d / l 唤起的外部命令，在选中项目目录执行
+[commands]
+open = "$SHELL"
+hunk = "hunk diff"
+lazygit = "lazygit"
