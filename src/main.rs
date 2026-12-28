@@ -3,6 +3,7 @@ mod display;
 mod git_status;
 mod logic;
 mod scan;
+mod tokens;
 
 use std::{
     cell::{Cell, RefCell},
@@ -12,27 +13,21 @@ use std::{
     sync::Arc,
 };
 
+use opentui::input::MouseEventKind;
 use opentui::prelude::*;
-use opentui::style::{Color, Span, Stylize};
+use opentui::style::{Span, Stylize};
 
 use crate::config::{Commands, Config};
 use crate::display::{
-    STATUS_WIDTH, display_path, display_width, ellipsis_left, layout_widths, pad_left, pad_right,
-    truncate_right, wrap_chars,
+    STATUS_WIDTH, branch_marker, branch_text_width, display_path, display_width, ellipsis_left,
+    group_marker, group_span, layout_widths, pad_left, pad_right, row_text_width, truncate_right,
+    wrap_chars,
 };
-use crate::git_status::{GitStatus, Project, status_text};
+use crate::git_status::{GitStatus, Project, status_parts};
 use crate::logic::{Action, Intent, Phase, State, Tool};
+use crate::tokens::{Tokens, span};
 
-const PRIMARY: Color = Color::rgb(0x18, 0x1B, 0x21);
-const SECONDARY: Color = Color::rgb(0x9A, 0xA3, 0xB2);
-const TERTIARY: Color = Color::rgb(0x2B, 0x4C, 0x7E);
-const TEXT: Color = Color::rgb(0xE6, 0xE9, 0xEF);
-const SELECTED_TEXT: Color = Color::rgb(0xF5, 0xF8, 0xFF);
-const ACCENT: Color = Color::rgb(0x67, 0xC8, 0xE8);
-const SUCCESS: Color = Color::rgb(0x7B, 0xD8, 0x8F);
-const WARNING: Color = Color::rgb(0xF0, 0xB4, 0x54);
-const ERROR: Color = Color::rgb(0xFF, 0xB0, 0xA8);
-const ERROR_BG: Color = Color::rgb(0x3A, 0x1E, 0x22);
+const TOKENS: Tokens = Tokens::DARK;
 
 const HINT: &str = "↑↓/jk move · Enter open · d hunk · l lazygit · Esc";
 const SEARCH_PROMPT: &str = "s 搜索名称 / 路径 / 分支  ·  r 刷新";
@@ -54,14 +49,6 @@ struct ScanUpdate {
     projects: Vec<Project>,
 }
 
-fn styled(text: String, fg: Color, bg: Option<Color>) -> Span<'static> {
-    let span = text.fg(fg);
-    match bg {
-        Some(bg) => span.bg(bg),
-        None => span,
-    }
-}
-
 fn spawn_status_fetch(proxy: AppProxy, path: String) {
     std::thread::spawn(move || {
         let git = git_status::fetch(&path);
@@ -77,22 +64,30 @@ fn render(ui: &Ui, state: &State) {
     let (prompt, prompt_fg, prompt_w) = if state.search_active {
         (
             format!("{}▌", state.query),
-            TEXT,
+            TOKENS.text.base,
             display_width(&state.query) + 1,
         )
     } else if state.query.is_empty() {
         (
             SEARCH_PROMPT.to_owned(),
-            SECONDARY,
+            TOKENS.text.muted,
             display_width(SEARCH_PROMPT),
         )
     } else {
-        (state.query.clone(), SECONDARY, display_width(&state.query))
+        (
+            state.query.clone(),
+            TOKENS.text.muted,
+            display_width(&state.query),
+        )
     };
-    let mut header = vec!["gp".fg(ACCENT).bold(), "  ".into(), prompt.fg(prompt_fg)];
-    header.push(styled(
+    let mut header = vec![
+        span("gp", TOKENS.text.action.primary.base, None).bold(),
+        span("  ", TOKENS.text.base, None),
+        span(prompt, prompt_fg, None),
+    ];
+    header.push(span(
         " ".repeat(width.saturating_sub(4 + prompt_w)),
-        TEXT,
+        TOKENS.text.base,
         None,
     ));
     ui.header.set_text(header);
@@ -105,16 +100,23 @@ fn render(ui: &Ui, state: &State) {
         } else {
             "  无匹配项目"
         };
-        lines.push(styled(pad_right(message, width), SECONDARY, None));
+        lines.push(span(pad_right(message, width), TOKENS.text.muted, None));
         lines.push("\n".into());
     } else {
         let widths = layout_widths(width);
         let mut rendered_rows = 0usize;
         let mut remaining_rows = rows;
-        for project in &items {
-            let path_chunks = wrap_chars(display_path(&project.path), widths.path);
+        let keys: Vec<String> = items.iter().map(|p| p.repo_key.clone()).collect();
+        for (idx, project) in items.iter().enumerate() {
+            let (group_start, group_end) = group_span(&keys, idx);
+            let group_size = group_end - group_start;
+            let index_in_group = idx - group_start;
+            let path_chunks = wrap_chars(
+                display_path(&project.path),
+                row_text_width(widths.path, &keys, idx),
+            );
             let branch = project.git.as_ref().map_or("", |g| g.branch.as_str());
-            let branch_chunks = wrap_chars(branch, widths.branch);
+            let branch_chunks = wrap_chars(branch, branch_text_width(widths.branch, &keys, idx));
             let item_rows = path_chunks.len() + branch_chunks.len();
             if rendered_rows + item_rows <= state.scroll {
                 rendered_rows += item_rows;
@@ -124,33 +126,39 @@ fn render(ui: &Ui, state: &State) {
                 break;
             }
             let selected = project.path == state.selected;
-            let bg = selected.then_some(TERTIARY);
-            let fg = if selected { SELECTED_TEXT } else { TEXT };
-            let muted = if selected { SELECTED_TEXT } else { SECONDARY };
-            let status = truncate_right(&status_text(&project.git), STATUS_WIDTH);
-            let remote = status
-                .find(' ')
-                .map(|idx| status[idx..].to_owned())
-                .unwrap_or_default();
-            let base = status[..status.len() - remote.len()].to_owned();
-            let base_fg = if selected {
-                SELECTED_TEXT
-            } else if project.git.as_ref().is_some_and(|g| !g.ok) {
-                ERROR
-            } else if project.git.as_ref().is_some_and(|g| g.changes > 0) {
-                WARNING
-            } else {
-                SUCCESS
-            };
-            let remote_fg = if selected { SELECTED_TEXT } else { ACCENT };
+            let bg = TOKENS.selection_bg(selected);
+            let fg = TOKENS.fg_for(TOKENS.text.base, selected);
+            let muted = TOKENS.fg_for(TOKENS.text.muted, selected);
+            let (base, remote) = status_parts(&project.git);
+            let base_fg = TOKENS.fg_for(
+                if project.git.as_ref().is_some_and(|g| !g.ok) {
+                    TOKENS.feedback.error
+                } else if project.git.as_ref().is_some_and(|g| g.changes > 0) {
+                    TOKENS.feedback.warning
+                } else {
+                    TOKENS.feedback.success
+                },
+                selected,
+            );
+            let remote_fg = TOKENS.fg_for(TOKENS.text.action.primary.base, selected);
 
             for (i, chunk) in path_chunks.iter().enumerate() {
                 let row = rendered_rows + i;
                 if row < state.scroll || row >= state.scroll + rows {
                     continue;
                 }
-                lines.push(styled(if i == 0 { "> " } else { "  " }.into(), muted, bg));
-                lines.push(styled(pad_right(chunk, widths.path), fg, bg));
+                let (marker, marker_accent) = group_marker(selected, group_size, index_in_group);
+                let marker_fg = if marker_accent && !selected {
+                    TOKENS.text.action.primary.base
+                } else {
+                    muted
+                };
+                lines.push(span(if i == 0 { marker } else { "    " }, marker_fg, bg));
+                lines.push(span(
+                    pad_right(chunk, row_text_width(widths.path, &keys, idx)),
+                    fg,
+                    bg,
+                ));
                 lines.push("\n".into());
                 remaining_rows = remaining_rows.saturating_sub(1);
             }
@@ -159,28 +167,35 @@ fn render(ui: &Ui, state: &State) {
                 if row < state.scroll || row >= state.scroll + rows {
                     continue;
                 }
-                lines.push(styled("  ".into(), muted, bg));
-                lines.push(styled(pad_right(chunk, widths.branch), muted, bg));
+                lines.push(span(branch_marker(group_size, index_in_group), muted, bg));
+                lines.push(span(
+                    pad_right(chunk, branch_text_width(widths.branch, &keys, idx)),
+                    muted,
+                    bg,
+                ));
                 if i + 1 == branch_chunks.len() {
                     if widths.time > 0 {
                         let time = project
                             .git
                             .as_ref()
                             .map_or("", |g| g.modified_text.as_str());
-                        lines.push(styled(" ".into(), muted, bg));
-                        lines.push(styled(pad_left(time, widths.time), muted, bg));
+                        lines.push(span(" ", muted, bg));
+                        lines.push(span(pad_left(time, widths.time), muted, bg));
                     }
-                    lines.push(styled(
-                        " ".repeat(STATUS_WIDTH.saturating_sub(display_width(&status))),
+                    lines.push(span(
+                        " ".repeat(
+                            STATUS_WIDTH
+                                .saturating_sub(display_width(&base) + display_width(&remote)),
+                        ),
                         muted,
                         bg,
                     ));
-                    lines.push(styled(base.clone(), base_fg, bg));
+                    lines.push(span(base.clone(), base_fg, bg));
                     if !remote.is_empty() {
-                        lines.push(styled(remote.clone(), remote_fg, bg));
+                        lines.push(span(remote.clone(), remote_fg, bg));
                     }
                 } else {
-                    lines.push(styled(" ".repeat(widths.meta), muted, bg));
+                    lines.push(span(" ".repeat(widths.meta), muted, bg));
                 }
                 lines.push("\n".into());
                 remaining_rows = remaining_rows.saturating_sub(1);
@@ -188,20 +203,20 @@ fn render(ui: &Ui, state: &State) {
             rendered_rows += item_rows;
         }
         if remaining_rows > 0 {
-            lines.push(styled(" ".repeat(width), TEXT, None));
+            lines.push(span(" ".repeat(width), TOKENS.text.base, None));
             lines.push("\n".into());
         }
     }
     ui.list.set_text(lines);
 
     let footer: Vec<Span<'static>> = if !state.error.is_empty() {
-        vec![styled(
+        vec![span(
             pad_right(
                 &truncate_right(&format!("错误：{}", state.error), width),
                 width,
             ),
-            ERROR,
-            Some(ERROR_BG),
+            TOKENS.feedback.error,
+            Some(TOKENS.background.feedback.error),
         )]
     } else {
         let hint = truncate_right(HINT, width / 2);
@@ -210,8 +225,8 @@ fn render(ui: &Ui, state: &State) {
             .selected_project()
             .map_or(String::new(), |p| ellipsis_left(&p.path, path_w));
         vec![
-            pad_right(&path, path_w).fg(SECONDARY),
-            format!(" {}", hint).fg(SECONDARY),
+            span(pad_right(&path, path_w), TOKENS.text.muted, None),
+            span(format!(" {hint}"), TOKENS.text.muted, None),
         ]
     };
     ui.footer.set_text(footer);
@@ -255,9 +270,13 @@ fn launch_external(
     let ui_task = ui.clone();
     let state_task = Rc::clone(state);
     app.release_terminal(move |cx| {
-        // Herdr sets TERM=dumb; hunkdiff's bundled OpenTUI then fails enum decoding with value 3.
+        // Herdr sets TERM=dumb, so restore a usable TERM for external tools.
         let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
         env.insert("TERM".into(), "xterm-256color".into());
+        if tool == Tool::Hunk {
+            // Ghostty makes hunkdiff's @opentui/core return unicode-wide (3), which its JS enum rejects.
+            env.insert("OPENTUI_FORCE_UNICODE".into(), "1".into());
+        }
         let result = Command::new("sh")
             .arg("-c")
             .arg(&expanded)
@@ -285,10 +304,17 @@ fn build_with(
 ) -> Rc<RefCell<State>> {
     let state = Rc::new(RefCell::new(initial));
     let commands = Rc::new(commands);
-    app.root().bg(PRIMARY).column();
-    let header = Text::new(app, "").bg(PRIMARY);
-    let list = Text::new(app, "").bg(PRIMARY).grow(1.0);
-    let footer = Text::new(app, "").bg(PRIMARY);
+    app.root().bg(TOKENS.background.base).column();
+    let header = Text::new(app, "")
+        .bg(TOKENS.background.base)
+        .wrap(WrapMode::None);
+    let list = Text::new(app, "")
+        .bg(TOKENS.background.base)
+        .wrap(WrapMode::None)
+        .grow(1.0);
+    let footer = Text::new(app, "")
+        .bg(TOKENS.background.base)
+        .wrap(WrapMode::None);
     app.root().add(&header).add(&list).add(&footer);
 
     let ui = Ui {
@@ -335,6 +361,18 @@ fn build_with(
             spawn_status_fetch(cx.app().proxy(), path);
         }
         render(&ui_scan, &state_scan.borrow());
+    });
+
+    let ui_mouse = ui.clone();
+    let state_mouse = Rc::clone(&state);
+    app.on_mouse(move |_cx, event| {
+        let delta = match event.kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            _ => return,
+        };
+        state_mouse.borrow_mut().scroll_rows(delta);
+        render(&ui_mouse, &state_mouse.borrow());
     });
 
     let state_key = Rc::clone(&state);
@@ -424,6 +462,7 @@ mod tests {
             .map(|name| Project {
                 path: format!("/repos/{name}"),
                 name: name.into(),
+                repo_key: format!("/repos/{name}"),
                 git: Some(GitStatus {
                     branch: "main".into(),
                     changes: 0,
@@ -549,6 +588,7 @@ mod tests {
         let project = Project {
             path: path.clone(),
             name: "notes".into(),
+            repo_key: path.clone(),
             git: Some(GitStatus {
                 branch: "main".into(),
                 changes: 1,
@@ -579,11 +619,157 @@ mod tests {
     }
 
     #[test]
+    fn render_shows_tree_markers_for_grouped_worktrees() {
+        let project = |path: &str, repo_key: &str, branch: &str| Project {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            repo_key: repo_key.into(),
+            git: Some(GitStatus {
+                branch: branch.into(),
+                changes: 1,
+                ahead: 0,
+                behind: 0,
+                upstream: false,
+                modified: 1700000000,
+                modified_text: "11-14 22:13".into(),
+                ok: true,
+            }),
+        };
+        let projects = vec![
+            project("/work/alpha-main", "repo-alpha", "main"),
+            project("/work/alpha-feat", "repo-alpha", "feat"),
+            project("/work/alpha-fix", "repo-alpha", "fix"),
+            project("/work/beta", "repo-beta", "main"),
+        ];
+        let app = TestApp::new(100, 12);
+        build_with(&app, State::new(projects), commands(), no_roots());
+        let text = screen(&app, 12);
+        assert!(text.contains("▸ /work/alpha-feat"), "group head:\n{text}");
+        assert!(
+            text.contains("  ├ /work/alpha-fix"),
+            "middle worktree:\n{text}"
+        );
+        assert!(
+            text.contains("  └ /work/alpha-main"),
+            "last worktree:\n{text}"
+        );
+        assert!(text.contains("  │ fix"), "branch connector:\n{text}");
+        assert!(
+            !text.contains("▸ /work/beta"),
+            "standalone has no marker:\n{text}"
+        );
+        let frame = app.render();
+        for row in 0..12 {
+            assert_eq!(
+                display_width(&frame.row(row)),
+                100,
+                "row {row} should fill terminal width exactly:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_moves_selection_with_viewport_and_keeps_scrolling_at_edges() {
+        let projects: Vec<Project> = (0..8)
+            .flat_map(|_| fixtures())
+            .enumerate()
+            .map(|(i, mut p)| {
+                p.path = format!("{}-{}", p.path, i);
+                p.repo_key = p.path.clone();
+                p
+            })
+            .collect();
+        let app = TestApp::new(100, 6);
+        let state = build_with(&app, State::new(projects), commands(), no_roots());
+        state.borrow_mut().visible_rows = 4;
+        let first = state.borrow().selected.clone();
+        app.scroll(50, 2, false);
+        app.scroll(50, 2, true);
+        assert!(
+            state.borrow().scroll > 0,
+            "one wheel down should advance the viewport"
+        );
+        assert_ne!(
+            state.borrow().selected,
+            first,
+            "wheel should move selection along with the viewport"
+        );
+        for _ in 0..20 {
+            app.scroll(50, 2, true);
+        }
+        assert_eq!(state.borrow().scroll, 28, "scroll should clamp at bottom");
+        let bottom = state.borrow().selected.clone();
+        app.press("j");
+        assert_ne!(
+            state.borrow().selected,
+            bottom,
+            "j at bottom should still move selection"
+        );
+        assert_eq!(state.borrow().scroll, 28, "j must not pull viewport away");
+        app.press("k");
+        assert_eq!(state.borrow().selected, bottom, "k should move back");
+        for _ in 0..20 {
+            app.scroll(50, 2, false);
+        }
+        assert_eq!(state.borrow().scroll, 0, "scroll should clamp at top");
+        assert_eq!(
+            state.borrow().selected,
+            first,
+            "top should select first item"
+        );
+        app.press("j");
+        assert_ne!(state.borrow().selected, first, "j should still move down");
+    }
+
+    #[test]
+    fn render_does_not_wrap_status_digits_onto_next_line() {
+        let project = |path: &str, key: &str, changes: u32| Project {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            repo_key: key.into(),
+            git: Some(GitStatus {
+                branch: "main".into(),
+                changes,
+                ahead: 2,
+                behind: 0,
+                upstream: true,
+                modified: 1700000000,
+                modified_text: "12-09 17:50".into(),
+                ok: true,
+            }),
+        };
+        let projects = vec![
+            project("/work/alpha-feat", "repo-alpha", 12),
+            project("/work/alpha-main", "repo-alpha", 0),
+        ];
+        let app = TestApp::new(80, 8);
+        build_with(&app, State::new(projects), commands(), no_roots());
+        let text = screen(&app, 8);
+        let frame = app.render();
+        let rows: Vec<String> = (0..8).map(|r| frame.row(r)).collect();
+        for row in &rows {
+            assert!(
+                display_width(row) <= 80,
+                "row must not exceed terminal width:\n{row:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|r| r.contains("● 12 ↑2")),
+            "status should stay on one line:\n{text}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.trim() == "12" || r.trim() == "↑2"),
+            "status digits/arrows must not wrap onto their own line:\n{text}"
+        );
+    }
+
+    #[test]
     fn render_wraps_long_branch_and_keeps_meta_on_last_line() {
         let branch = "feat/very-long-branch-name-that-needs-wrapping-across-lines";
         let project = Project {
             path: "/repos/git-tui".into(),
             name: "git-tui".into(),
+            repo_key: "/repos/git-tui".into(),
             git: Some(GitStatus {
                 branch: branch.into(),
                 changes: 1,

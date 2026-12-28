@@ -1,6 +1,8 @@
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind};
 
-use crate::display::{Widths, display_path, layout_widths, wrap_chars};
+use crate::display::{
+    Widths, branch_text_width, display_path, layout_widths, row_text_width, wrap_chars,
+};
 use crate::git_status::{GitStatus, Project};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,15 +94,46 @@ impl State {
                 fuzzy_match(&format!("{} {} {}", p.name, p.path, branch), &q)
             });
         }
-        let dirty = |p: &Project| p.git.as_ref().is_some_and(|g| g.ok && g.changes > 0);
+        let changes = |p: &Project| p.git.as_ref().map_or(0, |g| g.changes);
         let modified = |p: &Project| p.git.as_ref().map_or(0, |g| g.modified);
-        ordered.sort_by(|a, b| {
-            dirty(b)
-                .cmp(&dirty(a))
-                .then_with(|| modified(b).cmp(&modified(a)))
-                .then_with(|| a.path.cmp(&b.path))
+        let mut groups: std::collections::BTreeMap<&str, Vec<&Project>> =
+            std::collections::BTreeMap::new();
+        for p in ordered {
+            groups.entry(&p.repo_key).or_default().push(p);
+        }
+        let mut groups: Vec<(&str, Vec<&Project>)> = groups.into_iter().collect();
+        for (_, members) in &mut groups {
+            members.sort_by(|a, b| {
+                changes(b)
+                    .cmp(&changes(a))
+                    .then_with(|| modified(b).cmp(&modified(a)))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+        }
+        // Group order follows its most urgent worktree so dirty repos surface first.
+        fn rank<'a>(
+            key: &'a str,
+            members: &[&Project],
+            changes: impl Fn(&Project) -> u32,
+            modified: impl Fn(&Project) -> i64,
+        ) -> (u32, i64, &'a str) {
+            (
+                members.iter().map(|p| changes(p)).max().unwrap_or(0),
+                members.iter().map(|p| modified(p)).max().unwrap_or(0),
+                key,
+            )
+        }
+        groups.sort_by(|(ak, am), (bk, bm)| {
+            let a = rank(ak, am, changes, modified);
+            let b = rank(bk, bm, changes, modified);
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
         });
-        ordered
+        groups
+            .into_iter()
+            .flat_map(|(_, members)| members)
+            .collect()
     }
 
     pub fn selected_project(&self) -> Option<&Project> {
@@ -225,11 +258,41 @@ impl State {
         }
     }
 
+    /// Wheel scrolling moves the viewport by rendered rows and selects the first
+    /// item in it, so selection and scroll never diverge.
+    pub fn scroll_rows(&mut self, delta: isize) {
+        let items = self.visible();
+        let keys: Vec<String> = items.iter().map(|p| p.repo_key.clone()).collect();
+        let total_rows = items
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| self.item_rows(p, &keys, idx))
+            .sum::<usize>();
+        let max_scroll = total_rows.saturating_sub(self.visible_rows.max(1));
+        let scroll = (self.scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
+
+        let mut row = 0;
+        let mut selected = None;
+        for (idx, project) in items.iter().enumerate() {
+            row += self.item_rows(project, &keys, idx);
+            if row > scroll {
+                selected = Some(project.path.clone());
+                break;
+            }
+        }
+        self.scroll = scroll;
+        if let Some(path) = selected {
+            self.selected = path;
+        }
+        self.ensure_visible();
+    }
+
     pub fn ensure_visible(&mut self) {
         let items = self.visible();
+        let keys: Vec<String> = items.iter().map(|p| p.repo_key.clone()).collect();
         let mut row = 0;
-        for project in &items {
-            let height = self.item_rows(project);
+        for (idx, project) in items.iter().enumerate() {
+            let height = self.item_rows(project, &keys, idx);
             if project.path == self.selected {
                 let rows = self.visible_rows.max(1);
                 if row < self.scroll {
@@ -244,10 +307,14 @@ impl State {
         self.scroll = 0;
     }
 
-    fn item_rows(&self, project: &Project) -> usize {
-        let path_rows = wrap_chars(display_path(&project.path), self.widths.path).len();
+    fn item_rows(&self, project: &Project, keys: &[String], idx: usize) -> usize {
+        let path_rows = wrap_chars(
+            display_path(&project.path),
+            row_text_width(self.widths.path, keys, idx),
+        )
+        .len();
         let branch = project.git.as_ref().map_or("", |g| g.branch.as_str());
-        path_rows + wrap_chars(branch, self.widths.branch).len()
+        path_rows + wrap_chars(branch, branch_text_width(self.widths.branch, keys, idx)).len()
     }
 }
 
@@ -281,6 +348,7 @@ mod tests {
         .map(|(i, name)| Project {
             path: format!("/repos/{name}"),
             name: name.into(),
+            repo_key: format!("/repos/{name}"),
             git: Some(GitStatus {
                 branch: "main".into(),
                 changes: u32::from(i == 2),
@@ -387,6 +455,7 @@ mod tests {
         scanned.push(Project {
             path: "/repos/new-repo".into(),
             name: "new-repo".into(),
+            repo_key: "/repos/new-repo".into(),
             git: None,
         });
         state.reduce(Action::Refresh(scanned));
@@ -444,6 +513,74 @@ mod tests {
     }
 
     #[test]
+    fn sort_orders_by_change_count_and_groups_worktrees_of_same_repo() {
+        let mut projects = fixtures();
+        for p in &mut projects {
+            if let Some(git) = p.git.as_mut() {
+                git.changes = 0;
+                git.modified = 100;
+            }
+            p.repo_key.clone_from(&p.path);
+        }
+        projects.push(Project {
+            path: "/worktrees/alpha-feat".into(),
+            name: "alpha-feat".into(),
+            repo_key: "/repos/alpha".into(),
+            git: Some(GitStatus {
+                branch: "feat".into(),
+                changes: 1,
+                ahead: 0,
+                behind: 0,
+                upstream: false,
+                modified: 200,
+                modified_text: String::new(),
+                ok: true,
+            }),
+        });
+        projects.push(Project {
+            path: "/worktrees/alpha-fix".into(),
+            name: "alpha-fix".into(),
+            repo_key: "/repos/alpha".into(),
+            git: Some(GitStatus {
+                branch: "fix".into(),
+                changes: 3,
+                ahead: 0,
+                behind: 0,
+                upstream: false,
+                modified: 300,
+                modified_text: String::new(),
+                ok: true,
+            }),
+        });
+        projects.push(Project {
+            path: "/repos/beta".into(),
+            name: "beta".into(),
+            repo_key: "/repos/beta".into(),
+            git: Some(GitStatus {
+                branch: "main".into(),
+                changes: 2,
+                ahead: 0,
+                behind: 0,
+                upstream: false,
+                modified: 400,
+                modified_text: String::new(),
+                ok: true,
+            }),
+        });
+        let state = State::new(projects);
+        let paths: Vec<&str> = state.visible().iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(
+            &paths[..3],
+            [
+                "/worktrees/alpha-fix",
+                "/worktrees/alpha-feat",
+                "/repos/beta"
+            ],
+            "change count should rank groups and worktrees should stay adjacent"
+        );
+    }
+
+    #[test]
     fn selection_survives_status_reorder_by_identity() {
         let mut state = State::new(fixtures());
         state.reduce(Action::Move(1));
@@ -483,6 +620,36 @@ mod tests {
         }
         assert_eq!(state.scroll, 10);
         assert_eq!(state.selected, "/repos/git-tui");
+    }
+
+    #[test]
+    fn scroll_accounts_for_indented_group_path_wrapping() {
+        let mut projects = fixtures();
+        projects.retain(|p| p.path == "/repos/git-tui");
+        projects.push(Project {
+            path: "/repos/git-tui-worktree".into(),
+            name: "git-tui-worktree".into(),
+            repo_key: "/repos/git-tui".into(),
+            git: Some(GitStatus {
+                branch: "main".into(),
+                changes: 0,
+                ahead: 0,
+                behind: 0,
+                upstream: true,
+                modified: 2000,
+                modified_text: String::new(),
+                ok: true,
+            }),
+        });
+        let mut state = State::new(projects);
+        state.widths.path = 10;
+        state.widths.branch = 10;
+        state.visible_rows = 2;
+        state.reduce(Action::Move(1));
+        assert!(
+            state.scroll > 0,
+            "indented wrapped rows should advance scroll"
+        );
     }
 
     #[test]

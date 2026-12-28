@@ -25,6 +25,83 @@ pub fn layout_widths(width: usize) -> Widths {
     }
 }
 
+/// Extra display cells a grouped member's prefix consumes beyond `MARKER_WIDTH`.
+pub const GROUP_INDENT: usize = 2;
+
+/// Contiguous range `[start, end)` of projects sharing `repo_key` around `idx`.
+pub fn group_span(keys: &[String], idx: usize) -> (usize, usize) {
+    let key = &keys[idx];
+    let start = keys[..idx]
+        .iter()
+        .rposition(|k| k != key)
+        .map_or(0, |i| i + 1);
+    let end = keys[idx..]
+        .iter()
+        .position(|k| k != key)
+        .map_or(keys.len(), |i| idx + i);
+    (start, end)
+}
+
+/// Path-row prefix: `▸ ` group head (accent), `  ├ ` / `  └ ` members,
+/// `> ` / `  ` for standalone projects. Selection is shown by background/foreground.
+pub fn group_marker(
+    selected: bool,
+    group_size: usize,
+    index_in_group: usize,
+) -> (&'static str, bool) {
+    if group_size < 2 {
+        return (if selected { "> " } else { "  " }, false);
+    }
+    if index_in_group == 0 {
+        ("▸ ", true)
+    } else if index_in_group + 1 == group_size {
+        ("  └ ", false)
+    } else {
+        ("  ├ ", false)
+    }
+}
+
+/// Branch-row prefix: continues the group's vertical line under the head's text.
+pub fn branch_marker(group_size: usize, index_in_group: usize) -> &'static str {
+    if group_size < 2 {
+        return "  ";
+    }
+    if index_in_group == 0 {
+        "  │ "
+    } else if index_in_group + 1 == group_size {
+        "    "
+    } else {
+        "  │ "
+    }
+}
+
+/// Extra prefix cells for a project at `idx`, shared by rendering and scrolling.
+pub fn group_indent(keys: &[String], idx: usize) -> usize {
+    let (start, end) = group_span(keys, idx);
+    if end - start > 1 && idx > start {
+        GROUP_INDENT
+    } else {
+        0
+    }
+}
+
+/// Wrap width for a project's path at `idx`, shared by rendering and scrolling.
+/// `base` is already the width after `MARKER_WIDTH`, so only group indent is deducted.
+pub fn row_text_width(base: usize, keys: &[String], idx: usize) -> usize {
+    base.saturating_sub(group_indent(keys, idx))
+}
+
+/// Wrap width for a project's branch at `idx`: every branch row in a group has a
+/// 4-cell marker (`  │ ` / `    `), including the group head.
+pub fn branch_text_width(base: usize, keys: &[String], idx: usize) -> usize {
+    let (start, end) = group_span(keys, idx);
+    if end - start > 1 {
+        base.saturating_sub(GROUP_INDENT)
+    } else {
+        base
+    }
+}
+
 pub fn display_path(path: &str) -> &str {
     env::var_os("HOME").map_or(path, |home| home_relative(path, &home.to_string_lossy()))
 }
@@ -162,6 +239,31 @@ mod tests {
         assert_eq!(wrap_chars("我的笔记repo", 7), ["我的笔", "记repo"]);
         assert_eq!(wrap_chars("我的笔记repo", 8), ["我的笔记", "repo"]);
         assert_eq!(wrap_chars("", 8), [""]);
+    }
+
+    #[test]
+    fn group_markers_align_tree_under_group_head_text() {
+        assert_eq!(group_marker(false, 1, 0), ("  ", false));
+        assert_eq!(group_marker(true, 3, 1), ("  ├ ", false));
+        assert_eq!(group_marker(true, 1, 0), ("> ", false));
+        assert_eq!(group_marker(false, 3, 0), ("▸ ", true));
+        assert_eq!(group_marker(false, 3, 1), ("  ├ ", false));
+        assert_eq!(group_marker(false, 3, 2), ("  └ ", false));
+        assert_eq!(branch_marker(3, 0), "  │ ");
+        assert_eq!(branch_marker(3, 1), "  │ ");
+        assert_eq!(branch_marker(3, 2), "    ");
+        assert_eq!(branch_marker(1, 0), "  ");
+    }
+
+    #[test]
+    fn group_span_and_row_text_width_share_indent_rule() {
+        let keys = vec!["a".into(), "b".into(), "b".into(), "c".into()];
+        assert_eq!(group_span(&keys, 0), (0, 1));
+        assert_eq!(group_span(&keys, 1), (1, 3));
+        assert_eq!(group_span(&keys, 2), (1, 3));
+        assert_eq!(row_text_width(30, &keys, 1), 30);
+        assert_eq!(row_text_width(30, &keys, 2), 28);
+        assert_eq!(row_text_width(1, &keys, 2), 0);
     }
 
     #[test]

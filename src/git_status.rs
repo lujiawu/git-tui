@@ -1,4 +1,8 @@
-use std::{path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitStatus {
@@ -16,6 +20,8 @@ pub struct GitStatus {
 pub struct Project {
     pub path: String,
     pub name: String,
+    /// Common git dir shared by the main repo and its worktrees; falls back to `path`.
+    pub repo_key: String,
     pub git: Option<GitStatus>,
 }
 
@@ -26,12 +32,44 @@ impl Project {
             .unwrap_or(path.as_os_str())
             .to_string_lossy()
             .into_owned();
+        let canonical = fs::canonicalize(&path).unwrap_or(path.clone());
+        let repo_key = common_git_dir(&canonical.join(".git"))
+            .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
         Self {
             path: path.to_string_lossy().into_owned(),
             name,
+            repo_key,
             git: None,
         }
     }
+}
+
+/// Resolves the common git dir for both a `.git` directory (main repo) and
+/// a `.git` file (`gitdir: ...` in a linked worktree).
+fn common_git_dir(git_path: &Path) -> Option<String> {
+    if git_path.is_dir() {
+        return fs::canonicalize(git_path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    let content = fs::read_to_string(git_path).ok()?;
+    let gitdir = content
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)?;
+    let gitdir = Path::new(gitdir);
+    let gitdir = if gitdir.is_absolute() {
+        gitdir.to_path_buf()
+    } else {
+        git_path.parent()?.join(gitdir)
+    };
+    let canonical = fs::canonicalize(&gitdir).ok()?;
+    let common = canonical
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))
+        .and_then(|p| p.parent())
+        .unwrap_or(&canonical);
+    Some(common.to_string_lossy().into_owned())
 }
 
 /// `None` means the initial fetch has not returned yet; `?` means `git status` failed.
@@ -54,6 +92,18 @@ pub fn status_text(git: &Option<GitStatus>) -> String {
         }
     }
     text
+}
+
+/// Splits status into primary token (`● N` / `✓` / `?`) and upstream arrows (` ↑N ↓N`).
+pub fn status_parts(git: &Option<GitStatus>) -> (String, String) {
+    let text = status_text(git);
+    match text.find(['↑', '↓']) {
+        Some(idx) => (
+            text[..idx].trim_end().to_owned(),
+            format!(" {}", &text[idx..]),
+        ),
+        None => (text, String::new()),
+    }
 }
 
 pub fn fetch(path: &str) -> Option<GitStatus> {
@@ -165,6 +215,39 @@ mod tests {
     }
 
     #[test]
+    fn status_parts_preserves_full_status_text() {
+        let git = GitStatus {
+            branch: "main".into(),
+            changes: 12,
+            ahead: 2,
+            behind: 1,
+            upstream: true,
+            modified: 0,
+            modified_text: String::new(),
+            ok: true,
+        };
+        let (base, remote) = status_parts(&Some(git));
+        assert_eq!(format!("{base}{remote}"), "● 12 ↑2 ↓1");
+
+        let clean = GitStatus {
+            changes: 0,
+            ahead: 1,
+            ..GitStatus {
+                branch: "main".into(),
+                changes: 0,
+                ahead: 0,
+                behind: 0,
+                upstream: true,
+                modified: 0,
+                modified_text: String::new(),
+                ok: true,
+            }
+        };
+        let (base, remote) = status_parts(&Some(clean));
+        assert_eq!(format!("{base}{remote}"), "✓ ↑1");
+    }
+
+    #[test]
     fn failed_git_status_renders_question_mark() {
         let failed = GitStatus {
             branch: String::new(),
@@ -178,6 +261,27 @@ mod tests {
         };
         assert_eq!(status_text(&Some(failed)), "?");
         assert_eq!(status_text(&None), "");
+    }
+
+    #[test]
+    fn common_git_dir_maps_worktree_and_main_repo_to_same_key() {
+        let base = std::env::temp_dir().join(format!("gp-worktree-test-{}", std::process::id()));
+        let main = base.join("sources").join("demo");
+        let worktree = base.join("lines").join("demo");
+        fs::create_dir_all(main.join(".git").join("worktrees").join("demo"))
+            .expect("create main git dir and worktree admin dir");
+        fs::create_dir_all(&worktree).expect("create worktree dir");
+        fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main.join(".git").join("worktrees").join("demo").display()
+            ),
+        )
+        .expect("write worktree git file");
+
+        assert_eq!(Project::new(main).repo_key, Project::new(worktree).repo_key);
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]
