@@ -17,7 +17,7 @@ cp config.example.toml ~/.config/gp/config.toml
 
 - `↑` / `↓`（或 `j` / `k`）移动选中
 - `s` 激活搜索输入框，实时过滤（项目名 / 路径 / 分支，子序列模糊匹配）；激活时所有字符与 `Backspace` 都作用于输入框，`Esc` 收起输入框并保留过滤词；未激活时字母键不输入
-- 未激活时：`Enter` 打开打开方式菜单（`1` 终端 / `2` openidea / `3` diffcode / `4` zed，`↑↓` 移动，`Enter` 确认，`Esc` 取消）、`d` 唤起 `hunk diff`、`l` 唤起 `lazygit`、`r` 重扫目录并刷新 git 状态、`q` / `Esc` 退出
+- 未激活时：`Enter` 打开打开方式菜单（`1` 终端 / `2` openidea / `3` diffcode / `4` zed，`↑↓` 移动，`Enter` 确认，`Esc` 取消）、`d` 唤起 `hunk diff`、`l` 唤起 `lazygit`、`r` 重扫目录并刷新 git 状态、`?` 查看快捷键、`q` 退出（`Esc` 只关闭输入框/弹层，不退出）
 
 ## Status
 

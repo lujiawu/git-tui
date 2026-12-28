@@ -59,6 +59,8 @@ pub enum Intent {
     OpenPicker,
     ClosePicker,
     PickerMove(i32),
+    ToggleHelp,
+    CloseHelp,
     Launch(Tool),
     None,
 }
@@ -73,6 +75,8 @@ pub enum Action {
     OpenPicker,
     ClosePicker,
     PickerMove(i32),
+    ToggleHelp,
+    CloseHelp,
     Launch(Tool),
     Fail(String),
     Resume,
@@ -90,6 +94,7 @@ pub struct State {
     pub visible_rows: usize,
     pub widths: Widths,
     pub picker: Option<usize>,
+    pub help: bool,
 }
 
 impl State {
@@ -105,6 +110,7 @@ impl State {
             visible_rows: 20,
             widths: layout_widths(100),
             picker: None,
+            help: false,
         };
         state.selected = state
             .visible()
@@ -229,6 +235,8 @@ impl State {
                     self.picker = Some((index as i32 + delta).clamp(0, last) as usize);
                 }
             }
+            Action::ToggleHelp => self.help = !self.help,
+            Action::CloseHelp => self.help = false,
             Action::Launch(tool) => {
                 self.picker = None;
                 let Some(cur) = self.selected_project().cloned() else {
@@ -267,9 +275,18 @@ impl State {
                 KeyCode::Char(c) if key.modifiers.without_locks().is_empty() => match c {
                     'k' => Intent::PickerMove(-1),
                     'j' => Intent::PickerMove(1),
+                    'q' => Intent::Quit,
                     '1'..='4' => Intent::Launch(Tool::PICKER[c as usize - '1' as usize]),
                     _ => Intent::None,
                 },
+                _ => Intent::None,
+            };
+        }
+        if self.help {
+            return match key.code {
+                KeyCode::Escape => Intent::CloseHelp,
+                KeyCode::Char('?') if key.modifiers.without_locks().is_empty() => Intent::CloseHelp,
+                KeyCode::Char('q') if key.modifiers.without_locks().is_empty() => Intent::Quit,
                 _ => Intent::None,
             };
         }
@@ -281,7 +298,7 @@ impl State {
                 if self.search_active {
                     Intent::DeactivateSearch
                 } else {
-                    Intent::Quit
+                    Intent::None
                 }
             }
             KeyCode::Backspace => {
@@ -303,6 +320,7 @@ impl State {
                     'd' => Intent::Launch(Tool::Hunk),
                     'l' => Intent::Launch(Tool::LazyGit),
                     'r' => Intent::Refresh,
+                    '?' => Intent::ToggleHelp,
                     _ => Intent::None,
                 }
             }
@@ -477,6 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_toggles_help_and_escape_closes_it() {
+        let mut state = State::new(fixtures());
+        assert!(matches!(press(&state, "?"), Intent::ToggleHelp));
+        state.reduce(Action::ToggleHelp);
+        assert!(state.help);
+        assert!(matches!(press(&state, "?"), Intent::CloseHelp));
+        assert!(matches!(press(&state, "Escape"), Intent::CloseHelp));
+        assert!(matches!(press(&state, "j"), Intent::None));
+        state.reduce(Action::CloseHelp);
+        assert!(!state.help);
+        assert!(matches!(press(&state, "j"), Intent::Move(1)));
+    }
+
+    #[test]
     fn escape_closes_picker_keeping_search_and_selection() {
         let mut state = State::new(fixtures());
         state.reduce(Action::ActivateSearch);
@@ -513,6 +545,7 @@ mod tests {
         }
         assert_eq!(state.query, "");
         assert!(matches!(press(&state, "q"), Intent::Quit));
+        assert!(matches!(press(&state, "Escape"), Intent::None));
     }
 
     #[test]

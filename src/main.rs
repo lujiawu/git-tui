@@ -29,9 +29,20 @@ use crate::tokens::{Tokens, span};
 
 const TOKENS: Tokens = Tokens::DARK;
 
-const HINT: &str = "↑↓/jk move · Enter 打开方式 · d hunk · l lazygit · Esc";
-const PICKER_HINT: &str = "1-4 / ↑↓ 选择 · Enter 确认 · Esc 取消";
 const SEARCH_PROMPT: &str = "s 搜索名称 / 路径 / 分支  ·  r 刷新";
+const HELP_ROWS: [(&str, &str); 8] = [
+    ("↑↓ / j k", "移动选中"),
+    ("s", "搜索名称 / 路径 / 分支"),
+    (
+        "Enter",
+        "打开方式：1 终端 · 2 openidea · 3 diffcode · 4 zed",
+    ),
+    ("d", "hunk diff"),
+    ("l", "lazygit"),
+    ("r", "重扫目录并刷新 git 状态"),
+    ("?", "快捷键"),
+    ("q", "退出"),
+];
 
 #[derive(Clone)]
 struct Ui {
@@ -95,7 +106,13 @@ fn render(ui: &Ui, state: &State) {
 
     let items = state.visible();
     let mut lines: Vec<Span<'static>> = Vec::new();
-    if let Some(picker) = state.picker {
+    if state.help {
+        for (key, desc) in HELP_ROWS {
+            lines.push(span(format!("  {key:<12}"), TOKENS.text.muted, None));
+            lines.push(span(desc, TOKENS.text.base, None));
+            lines.push("\n".into());
+        }
+    } else if let Some(picker) = state.picker {
         for (i, tool) in Tool::PICKER.iter().enumerate() {
             let selected = i == picker;
             let bg = TOKENS.selection_bg(selected);
@@ -229,20 +246,10 @@ fn render(ui: &Ui, state: &State) {
             Some(TOKENS.background.feedback.error),
         )]
     } else {
-        let hint_text = if state.picker.is_some() {
-            PICKER_HINT
-        } else {
-            HINT
-        };
-        let hint = truncate_right(hint_text, width / 2);
-        let path_w = width.saturating_sub(display_width(&hint) + 1);
         let path = state
             .selected_project()
-            .map_or(String::new(), |p| ellipsis_left(&p.path, path_w));
-        vec![
-            span(pad_right(&path, path_w), TOKENS.text.muted, None),
-            span(format!(" {hint}"), TOKENS.text.muted, None),
-        ]
+            .map_or(String::new(), |p| ellipsis_left(&p.path, width));
+        vec![span(pad_right(&path, width), TOKENS.text.muted, None)]
     };
     ui.footer.set_text(footer);
 }
@@ -463,6 +470,14 @@ fn build_with(
                 state_key.borrow_mut().reduce(Action::PickerMove(delta));
                 render(&ui, &state_key.borrow());
             }
+            Intent::ToggleHelp => {
+                state_key.borrow_mut().reduce(Action::ToggleHelp);
+                render(&ui, &state_key.borrow());
+            }
+            Intent::CloseHelp => {
+                state_key.borrow_mut().reduce(Action::CloseHelp);
+                render(&ui, &state_key.borrow());
+            }
             Intent::Launch(tool) => {
                 launch_external(cx.app(), &state_key, &ui, &commands, tool);
             }
@@ -566,9 +581,27 @@ mod tests {
         );
         assert!(text.contains("✓"), "expected clean status, got:\n{text}");
         assert!(
-            text.contains("↑↓/jk move"),
-            "expected footer hint, got:\n{text}"
+            !text.contains("↑↓/jk move"),
+            "footer should not show shortcut hints:\n{text}"
         );
+        assert!(
+            text.contains("/repos/git-tui"),
+            "expected footer to show selected path:\n{text}"
+        );
+    }
+
+    #[test]
+    fn question_mark_shows_shortcuts_and_escape_returns_to_list() {
+        let app = TestApp::new(100, 14);
+        let state = build_with(&app, State::new(fixtures()), commands(), no_roots());
+        app.press("?");
+        assert!(state.borrow().help);
+        let text = screen(&app, 14);
+        assert!(text.contains("移动选中"), "expected help overlay:\n{text}");
+        assert!(text.contains("lazygit"), "expected help overlay:\n{text}");
+        app.press("Escape");
+        assert!(!state.borrow().help);
+        assert!(screen(&app, 14).contains("git-tui"));
     }
 
     #[test]
