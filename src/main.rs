@@ -8,7 +8,7 @@ mod tokens;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     rc::Rc,
     sync::Arc,
 };
@@ -29,7 +29,8 @@ use crate::tokens::{Tokens, span};
 
 const TOKENS: Tokens = Tokens::DARK;
 
-const HINT: &str = "↑↓/jk move · Enter open · d hunk · l lazygit · Esc";
+const HINT: &str = "↑↓/jk move · Enter 打开方式 · d hunk · l lazygit · Esc";
+const PICKER_HINT: &str = "1-4 / ↑↓ 选择 · Enter 确认 · Esc 取消";
 const SEARCH_PROMPT: &str = "s 搜索名称 / 路径 / 分支  ·  r 刷新";
 
 #[derive(Clone)]
@@ -94,7 +95,16 @@ fn render(ui: &Ui, state: &State) {
 
     let items = state.visible();
     let mut lines: Vec<Span<'static>> = Vec::new();
-    if items.is_empty() {
+    if let Some(picker) = state.picker {
+        for (i, tool) in Tool::PICKER.iter().enumerate() {
+            let selected = i == picker;
+            let bg = TOKENS.selection_bg(selected);
+            let fg = TOKENS.fg_for(TOKENS.text.base, selected);
+            let row = format!(" {}. {}", i + 1, tool.label());
+            lines.push(span(pad_right(&row, width), fg, bg));
+            lines.push("\n".into());
+        }
+    } else if items.is_empty() {
         let message = if state.projects.is_empty() {
             "  无扫描仓库：请检查配置中的 roots"
         } else {
@@ -219,7 +229,12 @@ fn render(ui: &Ui, state: &State) {
             Some(TOKENS.background.feedback.error),
         )]
     } else {
-        let hint = truncate_right(HINT, width / 2);
+        let hint_text = if state.picker.is_some() {
+            PICKER_HINT
+        } else {
+            HINT
+        };
+        let hint = truncate_right(hint_text, width / 2);
         let path_w = width.saturating_sub(display_width(&hint) + 1);
         let path = state
             .selected_project()
@@ -241,6 +256,9 @@ fn launch_external(
 ) {
     let command = match tool {
         Tool::Open => &commands.open,
+        Tool::OpenIdea => &commands.openidea,
+        Tool::DiffCode => &commands.diffcode,
+        Tool::Zed => &commands.zed,
         Tool::Hunk => &commands.hunk,
         Tool::LazyGit => &commands.lazygit,
     };
@@ -259,11 +277,36 @@ fn launch_external(
         render(ui, &state.borrow());
         return;
     };
-    let expanded = config::expand(command);
+    let expanded = config::expand(command).replace("{path}", &config::shell_quote(&path));
     let tool_name = tool.name();
     state.borrow_mut().reduce(Action::Launch(tool));
     if state.borrow().phase != Phase::External {
         render(ui, &state.borrow());
+        return;
+    }
+
+    if tool.detached() {
+        use std::os::unix::process::CommandExt;
+        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        env.insert("TERM".into(), "xterm-256color".into());
+        let result = Command::new("sh")
+            .arg("-c")
+            .arg(&expanded)
+            .current_dir(&path)
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        spawn_status_fetch(app.proxy(), path);
+        let mut current = state.borrow_mut();
+        current.reduce(Action::Resume);
+        if let Err(e) = result {
+            current.reduce(Action::Fail(format!("{tool_name} 启动失败：{e}")));
+        }
+        render(ui, &current);
         return;
     }
 
@@ -408,6 +451,18 @@ fn build_with(
                     let _ = proxy.send(ScanUpdate { projects });
                 });
             }
+            Intent::OpenPicker => {
+                state_key.borrow_mut().reduce(Action::OpenPicker);
+                render(&ui, &state_key.borrow());
+            }
+            Intent::ClosePicker => {
+                state_key.borrow_mut().reduce(Action::ClosePicker);
+                render(&ui, &state_key.borrow());
+            }
+            Intent::PickerMove(delta) => {
+                state_key.borrow_mut().reduce(Action::PickerMove(delta));
+                render(&ui, &state_key.borrow());
+            }
             Intent::Launch(tool) => {
                 launch_external(cx.app(), &state_key, &ui, &commands, tool);
             }
@@ -480,6 +535,9 @@ mod tests {
     fn commands() -> Commands {
         Commands {
             open: "$SHELL".into(),
+            openidea: "openidea".into(),
+            diffcode: "diffcode".into(),
+            zed: "zed".into(),
             hunk: "hunk".into(),
             lazygit: "lazygit".into(),
         }
@@ -511,6 +569,23 @@ mod tests {
             text.contains("↑↓/jk move"),
             "expected footer hint, got:\n{text}"
         );
+    }
+
+    #[test]
+    fn enter_shows_open_picker_and_escape_returns_to_list() {
+        let app = TestApp::new(100, 8);
+        let state = build_with(&app, State::new(fixtures()), commands(), no_roots());
+        app.press("Enter");
+        let text = screen(&app, 8);
+        assert!(text.contains("1. 终端"), "expected picker menu:\n{text}");
+        assert!(text.contains("4. zed"), "expected picker menu:\n{text}");
+        assert_eq!(state.borrow().picker, Some(0));
+        app.press("j");
+        assert_eq!(state.borrow().picker, Some(1));
+        app.press("Escape");
+        assert_eq!(state.borrow().picker, None);
+        let text = screen(&app, 8);
+        assert!(text.contains("git-tui"), "expected list back:\n{text}");
     }
 
     #[test]

@@ -10,6 +10,9 @@ pub struct Config {
 
 pub struct Commands {
     pub open: String,
+    pub openidea: String,
+    pub diffcode: String,
+    pub zed: String,
     pub hunk: String,
     pub lazygit: String,
 }
@@ -56,6 +59,9 @@ fn parse(raw: &str) -> Result<Config, String> {
     let commands = match value.get("commands") {
         None => Commands {
             open: "$SHELL".into(),
+            openidea: "openidea".into(),
+            diffcode: "diffcode".into(),
+            zed: "zed".into(),
             hunk: "hunk diff".into(),
             lazygit: "lazygit".into(),
         },
@@ -69,6 +75,9 @@ fn parse(raw: &str) -> Result<Config, String> {
             };
             Commands {
                 open: get("open", "$SHELL")?,
+                openidea: get("openidea", "openidea")?,
+                diffcode: get("diffcode", "diffcode")?,
+                zed: get("zed", "zed")?,
                 hunk: get("hunk", "hunk diff")?,
                 lazygit: get("lazygit", "lazygit")?,
             }
@@ -119,10 +128,19 @@ pub fn expand(input: &str) -> String {
     out
 }
 
+fn program_token(expanded: &str) -> Option<&str> {
+    expanded.split_whitespace().find(|token| {
+        let Some((name, _)) = token.split_once('=') else {
+            return true;
+        };
+        !(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.is_empty())
+    })
+}
+
 /// Checks the first token of a configured command before handing the terminal to it.
 pub fn program_available(command: &str) -> bool {
     let expanded = expand(command);
-    let Some(program) = expanded.split_whitespace().next() else {
+    let Some(program) = program_token(&expanded) else {
         return false;
     };
     if program.contains('/') {
@@ -135,11 +153,12 @@ pub fn program_available(command: &str) -> bool {
 }
 
 pub fn command_program(command: &str) -> String {
-    expand(command)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    let expanded = expand(command);
+    program_token(&expanded).unwrap_or_default().to_owned()
+}
+
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -151,6 +170,9 @@ mod tests {
         let cfg = parse("roots = [\".\"]\n").expect("valid config");
         assert_eq!(cfg.roots.len(), 1);
         assert_eq!(cfg.commands.open, "$SHELL");
+        assert_eq!(cfg.commands.openidea, "openidea");
+        assert_eq!(cfg.commands.diffcode, "diffcode");
+        assert_eq!(cfg.commands.zed, "zed");
         assert_eq!(cfg.commands.hunk, "hunk diff");
         assert_eq!(cfg.commands.lazygit, "lazygit");
     }
@@ -160,7 +182,7 @@ mod tests {
         let dir = std::env::temp_dir().join("gp-config-test");
         fs::create_dir_all(&dir).expect("create temp dir");
         let raw = format!(
-            "roots = [\"{}\", \"{}/.\"]\n[commands]\nopen = \"fish\"\nhunk = \"my-hunk\"\n",
+            "roots = [\"{}\", \"{}/.\"]\n[commands]\nopen = \"fish\"\nhunk = \"my-hunk\"\nzed = \"zed --wait\"\n",
             dir.display(),
             dir.display()
         );
@@ -168,6 +190,8 @@ mod tests {
         assert_eq!(cfg.roots.len(), 1);
         assert_eq!(cfg.commands.open, "fish");
         assert_eq!(cfg.commands.hunk, "my-hunk");
+        assert_eq!(cfg.commands.zed, "zed --wait");
+        assert_eq!(cfg.commands.openidea, "openidea");
         assert_eq!(cfg.commands.lazygit, "lazygit");
         let partial = parse(&format!(
             "roots = [\"{}\"]\n[commands]\nopen = \"fish\"\n",
@@ -181,6 +205,19 @@ mod tests {
     #[test]
     fn parse_rejects_config_without_roots() {
         assert!(parse("[commands]\nhunk = \"hunk\"\n").is_err());
+    }
+
+    #[test]
+    fn shell_quote_wraps_paths_with_spaces_and_quotes() {
+        assert_eq!(shell_quote("/a b/proj"), "'/a b/proj'");
+        assert_eq!(shell_quote("/a/it's"), "'/a/it'\\''s'");
+    }
+
+    #[test]
+    fn program_checks_skip_leading_env_assignments() {
+        let command = "GTK_MODULES= GTK_USE_PORTAL=1 /bin/sh";
+        assert!(program_available(command));
+        assert_eq!(command_program(command), "/bin/sh");
     }
 
     #[test]

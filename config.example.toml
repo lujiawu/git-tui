@@ -5,8 +5,12 @@ roots = [
   "~/Projects",
 ]
 
-# 可选：覆盖 Enter / d / l 唤起的外部命令，在选中项目目录执行
+# 可选：覆盖 Enter 打开方式菜单 / d / l 唤起的外部命令，在选中项目目录执行
+# {path} 会替换为当前选中项目的绝对路径（自动 shell 转义）
 [commands]
 open = "$SHELL"
+openidea = "openidea {path}"
+diffcode = "diffcode {path}"
+zed = "zed {path}"
 hunk = "hunk diff"
 lazygit = "lazygit"

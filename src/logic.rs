@@ -14,17 +14,37 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Open,
+    OpenIdea,
+    DiffCode,
+    Zed,
     Hunk,
     LazyGit,
 }
 
 impl Tool {
+    pub const PICKER: [Tool; 4] = [Self::Open, Self::OpenIdea, Self::DiffCode, Self::Zed];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::OpenIdea => "openidea",
+            Self::DiffCode => "diffcode",
+            Self::Zed => "zed",
             Self::Hunk => "hunk",
             Self::LazyGit => "lazygit",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "终端",
+            other => other.name(),
+        }
+    }
+
+    /// GUI editors open detached; the TUI stays active instead of handing over the terminal.
+    pub fn detached(self) -> bool {
+        matches!(self, Self::OpenIdea | Self::DiffCode | Self::Zed)
     }
 }
 
@@ -36,6 +56,9 @@ pub enum Intent {
     ActivateSearch,
     DeactivateSearch,
     Refresh,
+    OpenPicker,
+    ClosePicker,
+    PickerMove(i32),
     Launch(Tool),
     None,
 }
@@ -47,6 +70,9 @@ pub enum Action {
     ActivateSearch,
     DeactivateSearch,
     Refresh(Vec<Project>),
+    OpenPicker,
+    ClosePicker,
+    PickerMove(i32),
     Launch(Tool),
     Fail(String),
     Resume,
@@ -63,6 +89,7 @@ pub struct State {
     pub scroll: usize,
     pub visible_rows: usize,
     pub widths: Widths,
+    pub picker: Option<usize>,
 }
 
 impl State {
@@ -77,6 +104,7 @@ impl State {
             scroll: 0,
             visible_rows: 20,
             widths: layout_widths(100),
+            picker: None,
         };
         state.selected = state
             .visible()
@@ -193,7 +221,16 @@ impl State {
                     self.scroll = 0;
                 }
             }
+            Action::OpenPicker => self.picker = Some(0),
+            Action::ClosePicker => self.picker = None,
+            Action::PickerMove(delta) => {
+                if let Some(index) = self.picker {
+                    let last = Tool::PICKER.len().saturating_sub(1) as i32;
+                    self.picker = Some((index as i32 + delta).clamp(0, last) as usize);
+                }
+            }
             Action::Launch(tool) => {
+                self.picker = None;
                 let Some(cur) = self.selected_project().cloned() else {
                     self.error = "无选中项目，未启动".into();
                     return;
@@ -221,10 +258,25 @@ impl State {
         if key.kind != KeyEventKind::Press {
             return Intent::None;
         }
+        if let Some(index) = self.picker {
+            return match key.code {
+                KeyCode::Up => Intent::PickerMove(-1),
+                KeyCode::Down => Intent::PickerMove(1),
+                KeyCode::Enter => Intent::Launch(Tool::PICKER[index]),
+                KeyCode::Escape => Intent::ClosePicker,
+                KeyCode::Char(c) if key.modifiers.without_locks().is_empty() => match c {
+                    'k' => Intent::PickerMove(-1),
+                    'j' => Intent::PickerMove(1),
+                    '1'..='4' => Intent::Launch(Tool::PICKER[c as usize - '1' as usize]),
+                    _ => Intent::None,
+                },
+                _ => Intent::None,
+            };
+        }
         match key.code {
             KeyCode::Up => Intent::Move(-1),
             KeyCode::Down => Intent::Move(1),
-            KeyCode::Enter => Intent::Launch(Tool::Open),
+            KeyCode::Enter => Intent::OpenPicker,
             KeyCode::Escape => {
                 if self.search_active {
                     Intent::DeactivateSearch
@@ -386,6 +438,8 @@ mod tests {
         state.reduce(Action::Move(1));
         let picked = state.selected.clone();
         assert_eq!(picked, "/repos/git-tui");
+        assert!(matches!(press(&state, "Enter"), Intent::OpenPicker));
+        state.reduce(Action::OpenPicker);
         assert!(matches!(press(&state, "Enter"), Intent::Launch(Tool::Open)));
         state.reduce(Action::Launch(Tool::Open));
         assert_eq!(state.phase, Phase::External);
@@ -395,6 +449,48 @@ mod tests {
         assert!(state.search_active);
         assert_eq!(state.selected, picked);
         assert_eq!(state.visible()[0].path, "/repos/agent-kit");
+    }
+
+    #[test]
+    fn enter_opens_picker_and_digits_or_arrows_launch_tools() {
+        let mut state = State::new(fixtures());
+        assert!(matches!(press(&state, "Enter"), Intent::OpenPicker));
+        state.reduce(Action::OpenPicker);
+        assert_eq!(state.picker, Some(0));
+        assert!(matches!(press(&state, "Down"), Intent::PickerMove(1)));
+        state.reduce(Action::PickerMove(1));
+        assert_eq!(state.picker, Some(1));
+        assert!(matches!(
+            press(&state, "Enter"),
+            Intent::Launch(Tool::OpenIdea)
+        ));
+        for (key, tool) in [
+            ("2", Tool::OpenIdea),
+            ("3", Tool::DiffCode),
+            ("4", Tool::Zed),
+        ] {
+            assert!(matches!(press(&state, key), Intent::Launch(t) if t == tool));
+        }
+        state.reduce(Action::Launch(Tool::Zed));
+        assert_eq!(state.picker, None);
+        assert_eq!(state.phase, Phase::External);
+    }
+
+    #[test]
+    fn escape_closes_picker_keeping_search_and_selection() {
+        let mut state = State::new(fixtures());
+        state.reduce(Action::ActivateSearch);
+        state.reduce(Action::Type('g'));
+        state.reduce(Action::Move(1));
+        let picked = state.selected.clone();
+        state.reduce(Action::OpenPicker);
+        assert!(matches!(press(&state, "Escape"), Intent::ClosePicker));
+        state.reduce(Action::ClosePicker);
+        assert_eq!(state.picker, None);
+        assert_eq!(state.query, "g");
+        assert!(state.search_active);
+        assert_eq!(state.selected, picked);
+        assert_eq!(state.phase, Phase::List);
     }
 
     #[test]
